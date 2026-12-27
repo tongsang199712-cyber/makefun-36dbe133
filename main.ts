@@ -1,96 +1,85 @@
-import fs from "node:fs";
+const fs = require("node:fs");
 
-// Keep each distinct line once, at its last occurrence, byte-exactly.
-// Walk the lines backwards: the first time a line is met from the end is
-// its last occurrence, so those lines are kept and every earlier copy is
-// dropped. Kept segments are then compacted forward inside the same buffer.
-const { MAKEFUN_INPUT_DIR: inputDir = "/input", MAKEFUN_OUTPUT_DIR: outputDir = "/output" } = process.env;
-const name = fs.readdirSync(inputDir).find((file) => file.endsWith(".in")) as string;
-const data = fs.readFileSync(inputDir + "/" + name);
+const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+const name = fs.readdirSync(inputDir).find((entry) => entry.endsWith(".in"));
+const buf = fs.readFileSync(inputDir + "/" + name);
+const n = buf.length;
 
-// Start offset of every line. The file ends with one LF, so a start is only
-// recorded when a byte follows the newline.
-let starts = new Uint32Array(Math.max(1024, (data.length >> 3) + 2));
-let count = 0;
-if (data.length > 0) {
-  starts[count++] = 0;
-  for (let at = data.indexOf(10); at !== -1 && at + 1 < data.length; at = data.indexOf(10, at + 1)) {
-    if (count === starts.length) {
-      const grown = new Uint32Array(count * 2);
-      grown.set(starts);
-      starts = grown;
-    }
-    starts[count++] = at + 1;
+// Open-addressing table of kept lines. Each slot holds the position of a
+// kept line in the (compacted) buffer, plus one, so zero means empty.
+// Distinct lines number at most n / 2 (a line is at least one byte plus
+// its LF), so a table of that size keeps the load factor moderate.
+let cap = 16;
+while (cap < n / 2) cap <<= 1;
+const table = new Int32Array(cap);
+// Packed key for lines of up to three bytes (length in the top byte);
+// -1 marks a longer line, which is compared byte by byte instead.
+const keys = new Int32Array(cap);
+const mask = cap - 1;
+
+// Walk the lines from the end. A line seen for the first time on this
+// walk is at its last occurrence, so it is kept; later sightings on the
+// walk are earlier copies and are dropped. Kept lines are compacted
+// towards the end of the buffer as we go, which leaves the answer as
+// the buffer's tail, already in order.
+let destEnd = n;
+let lineEnd = n - 1; // index of the LF ending the current line
+while (lineEnd >= 0) {
+  let hash = 0x811c9dc5;
+  let j = lineEnd - 1;
+  while (j >= 0 && buf[j] !== 10) {
+    hash = Math.imul(hash ^ buf[j], 0x01000193);
+    j--;
   }
-}
+  const start = j + 1;
+  const len = lineEnd - start;
+  hash ^= len;
+  hash ^= hash >>> 16;
+  hash = Math.imul(hash, 0x45d9f3b);
+  hash ^= hash >>> 16;
 
-// Open-addressing table of the lines met so far (from the end). Short lines
-// pack exactly into one number, so they compare by that key alone; longer
-// lines hash every byte and, on a slot collision, compare every byte, so
-// lines that merely share a hash, a length, or both ends stay distinct.
-let size = 1024;
-while (size < count * 2) size <<= 1;
-const table = new Int32Array(size);
-const keys = new Float64Array(size);
-const mask = size - 1;
-const kept = new Uint8Array(count);
-
-for (let index = count - 1; index >= 0; index--) {
-  const start = starts[index];
-  const end = index + 1 < count ? starts[index + 1] - 1 : data.length - 1;
-  const length = end - start;
-  const short = length <= 6;
-  let hash: number;
   let key = -1;
-  if (short) {
-    key = length;
-    for (let at = start; at < end; at++) key = key * 256 + data[at];
-    hash = Math.imul((key | 0) ^ ((key / 4294967296) | 0), 0x9e3779b1);
-  } else {
-    hash = (length + 0x9e3779b9) | 0;
-    for (let at = start; at < end; at++) hash = Math.imul(hash ^ data[at], 16777619);
-    hash ^= hash >>> 13;
-    hash = Math.imul(hash, 0x5bd1e995);
-    hash ^= hash >>> 15;
+  if (len <= 3) {
+    key = len << 24;
+    for (let k = 0; k < len; k++) key |= buf[start + k] << (16 - 8 * k);
   }
   let slot = hash & mask;
-  while (true) {
-    const current = table[slot];
-    if (current === 0) {
-      table[slot] = index + 1;
-      keys[slot] = key;
-      kept[index] = 1;
-      break;
-    }
-    if (short) {
-      if (keys[slot] === key) break;
-    } else if (keys[slot] === -1) {
-      const other = current - 1;
-      const otherStart = starts[other];
-      const otherEnd = other + 1 < count ? starts[other + 1] - 1 : data.length - 1;
-      if (otherEnd - otherStart === length) {
-        let same = true;
-        for (let at = 0; at < length; at++) {
-          if (data[start + at] !== data[otherStart + at]) {
-            same = false;
-            break;
-          }
-        }
-        if (same) break;
+  let duplicate = false;
+  for (;;) {
+    const stored = table[slot];
+    if (stored === 0) break;
+    if (keys[slot] === key) {
+      if (key !== -1) {
+        duplicate = true;
+        break;
+      }
+      const pos = stored - 1;
+      // Equal only if every byte matches and the stored line ends
+      // exactly where this one does (its next byte is the LF).
+      let k = 0;
+      while (k < len && buf[pos + k] === buf[start + k]) k++;
+      if (k === len && buf[pos + len] === 10) {
+        duplicate = true;
+        break;
       }
     }
     slot = (slot + 1) & mask;
   }
+
+  if (!duplicate) {
+    const dest = destEnd - len - 1;
+    table[slot] = dest + 1;
+    keys[slot] = key;
+    if (dest !== start) {
+      for (let k = len; k >= 0; k--) buf[dest + k] = buf[start + k];
+    }
+    destEnd = dest;
+  }
+  lineEnd = j;
 }
 
-// Compact the kept lines, each with its LF, to the front of the buffer.
-// Destination never passes source, so copying in place is safe.
-let out = 0;
-for (let index = 0; index < count; index++) {
-  if (!kept[index]) continue;
-  const start = starts[index];
-  const end = index + 1 < count ? starts[index + 1] : data.length;
-  if (out !== start) data.copyWithin(out, start, end);
-  out += end - start;
-}
-fs.writeFileSync(outputDir + "/" + name.slice(0, -3) + ".out", data.subarray(0, out));
+fs.writeFileSync(
+  outputDir + "/" + name.slice(0, -3) + ".out",
+  buf.subarray(destEnd),
+);
