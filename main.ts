@@ -10,16 +10,18 @@ const data = fs.readFileSync(inputDir + "/" + name);
 
 // Start offset of every line. The file ends with one LF, so a start is only
 // recorded when a byte follows the newline.
-let starts = new Uint32Array(1024);
+let starts = new Uint32Array(Math.max(1024, (data.length >> 3) + 2));
 let count = 0;
-starts[count++] = 0;
-for (let at = data.indexOf(10); at !== -1 && at + 1 < data.length; at = data.indexOf(10, at + 1)) {
-  if (count === starts.length) {
-    const grown = new Uint32Array(count * 2);
-    grown.set(starts);
-    starts = grown;
+if (data.length > 0) {
+  starts[count++] = 0;
+  for (let at = data.indexOf(10); at !== -1 && at + 1 < data.length; at = data.indexOf(10, at + 1)) {
+    if (count === starts.length) {
+      const grown = new Uint32Array(count * 2);
+      grown.set(starts);
+      starts = grown;
+    }
+    starts[count++] = at + 1;
   }
-  starts[count++] = at + 1;
 }
 
 // Open-addressing table of the lines met so far (from the end). Short lines
@@ -37,23 +39,26 @@ for (let index = count - 1; index >= 0; index--) {
   const start = starts[index];
   const end = index + 1 < count ? starts[index + 1] - 1 : data.length - 1;
   const length = end - start;
-  let hash = (length + 0x9e3779b9) | 0;
-  let key = length;
-  for (let at = start; at < end; at++) {
-    const byte = data[at];
-    hash = Math.imul(hash ^ byte, 16777619);
-    key = key * 256 + byte;
-  }
   const short = length <= 6;
-  hash ^= hash >>> 13;
-  hash = Math.imul(hash, 0x5bd1e995);
-  hash ^= hash >>> 15;
+  let hash: number;
+  let key = -1;
+  if (short) {
+    key = length;
+    for (let at = start; at < end; at++) key = key * 256 + data[at];
+    hash = Math.imul((key | 0) ^ ((key / 4294967296) | 0), 0x9e3779b1);
+  } else {
+    hash = (length + 0x9e3779b9) | 0;
+    for (let at = start; at < end; at++) hash = Math.imul(hash ^ data[at], 16777619);
+    hash ^= hash >>> 13;
+    hash = Math.imul(hash, 0x5bd1e995);
+    hash ^= hash >>> 15;
+  }
   let slot = hash & mask;
   while (true) {
     const current = table[slot];
     if (current === 0) {
       table[slot] = index + 1;
-      keys[slot] = short ? key : -1;
+      keys[slot] = key;
       kept[index] = 1;
       break;
     }
